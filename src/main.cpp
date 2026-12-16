@@ -1,4 +1,6 @@
 #include "ec100.hpp"
+#include "profile.hpp"
+#include "stream_test.hpp"
 #include <ecrt.h>
 
 #include <algorithm>
@@ -11,6 +13,8 @@
 #include <cstring>
 #include <ctime>
 #include <memory>
+#include <pthread.h>
+#include <sched.h>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -19,6 +23,7 @@ namespace {
 using namespace std::chrono_literals;
 constexpr std::int64_t second = 1'000'000'000;
 std::atomic<bool> stop{false};
+sigset_t termination;
 static_assert(std::atomic<bool>::is_always_lock_free);
 void interrupt(int) { stop.store(true); }
 
@@ -33,7 +38,7 @@ struct Bus {
     ec_slave_config_t *slave{};
     ec_domain_t *domain{};
     uint8_t *data{};
-    unsigned rx[1]{}, tx[4]{}; // actual domain offsets of the five PDOs
+    unsigned rx[1]{}, tx[12]{}; // registered PDO offsets
     uint16_t position{};
     unsigned slave_count{};
 };
@@ -75,7 +80,7 @@ void discover(Bus &b) {
 // Validate the actual entries, including sub-byte fields and trailing padding.
 template<std::size_t N>
 unsigned register_sm(Bus &b, uint8_t sm, ec_direction_t direction,
-                     const ec100::Pdo (&expected)[N], unsigned (&offsets)[N]) {
+                     const ec100::Pdo (&expected)[N], unsigned *offsets) {
     ec_sync_info_t sync{};
     if (ecrt_master_get_sync_manager(b.master, b.position, sm, &sync) ||
         sync.dir != direction || sync.n_pdos != N) {
@@ -120,8 +125,8 @@ unsigned register_sm(Bus &b, uint8_t sm, ec_direction_t direction,
     return bits;
 }
 
-void configure(Bus &b, unsigned cycle_us) {
-    discover(b);
+void configure(Bus &b, test::Sdo &sdo, const test::Plan &plan, bool streaming) {
+    const auto cycle_us = plan.cycle_us;
     b.slave = ecrt_master_slave_config(b.master, 0, b.position, ec100::vendor_id, ec100::product_code);
     b.domain = ecrt_master_create_domain(b.master);
     if (!b.slave || !b.domain) throw std::runtime_error("slave/domain creation failed");
@@ -129,17 +134,30 @@ void configure(Bus &b, unsigned cycle_us) {
     if (ecrt_master_select_reference_clock(b.master, b.slave))
         throw std::runtime_error("cannot select EC100 reference clock");
     const auto outputs = register_sm(b, 2, EC_DIR_OUTPUT, ec100::rx, b.rx);
-    const auto inputs = register_sm(b, 3, EC_DIR_INPUT, ec100::tx, b.tx);
+    // The scan cache can still show the last test assignment after PREOP restore.
+    ec_sync_info_t sm3{};
+    if (ecrt_master_get_sync_manager(b.master, b.position, 3, &sm3) || sm3.dir != EC_DIR_INPUT)
+        throw std::runtime_error("SM3 missing or wrong direction");
+    const auto inputs = streaming || sm3.n_pdos != 4
+        ? test::register_tx(sdo, b.slave, b.domain, plan.slots, b.tx)
+        : register_sm(b, 3, EC_DIR_INPUT, ec100::tx, b.tx);
     const auto bytes = ecrt_domain_size(b.domain);
     std::printf("SM2=%u B SM3=%u B domain=%zu B trigger=0 CLOCK_MONOTONIC period=%u us\n",
                 outputs / 8, inputs / 8, bytes, cycle_us);
-    if (outputs != 4 * 8 || inputs != 212 * 8 || bytes != 216 ||
+    if (outputs != 4 * 8 || inputs != (212 + plan.slots * 256) * 8 || bytes != 4 + inputs / 8 ||
         b.rx[0] != 0 || b.tx[0] != 4)
-        throw std::runtime_error("expected contiguous 4 B output + 212 B input");
+        throw std::runtime_error("inconsistent domain layout");
     if (ecrt_master_set_send_interval(b.master, cycle_us) ||
         ecrt_master_activate(b.master) || !(b.data = ecrt_domain_data(b.domain)))
         throw std::runtime_error("master activation failed");
     EC_WRITE_U32(b.data + b.rx[0], 0);
+    // IgH 1.6.14 domain.c splits between FMMUs only. Never enqueue an
+    // unsendable datagram, which would also stall the master FSM.
+    if (inputs / 8 > 1486) {
+        std::fprintf(stderr, "IgH 1.6.14: SM3 FMMU %u B exceeds 1486 B per datagram, "
+                     "domain activated for inspection only, no queue/OP/START\n", inputs / 8);
+        throw std::runtime_error("SM3 needs segmentation within one FMMU");
+    }
 }
 
 struct Sample {
@@ -175,6 +193,8 @@ struct Stats {
     ec_domain_state_t domain{};
     unsigned long cycles{}, missed{}, good{}, bad_wc{}, lost_op{}, lost_link{}, count_changes{}, errors{};
     std::int64_t now{}, start{}, min_dt{INT64_MAX}, max_dt{}, sum_dt{}, max_late{};
+    std::int64_t last_send{}, shortest{INT64_MAX}, longest{};
+    unsigned long rephased{}, outside{};
     bool valid{};
     uint32_t counter{}, current_ua{};
     Sample samples[3]{};
@@ -239,6 +259,9 @@ void print(const Stats &s, std::int64_t period, bool final) {
                     " late_max_us=%.1f missed=%lu\n",
                     s.min_dt / 1e3, s.sum_dt / 1e3 / (s.cycles - 1), s.max_dt / 1e3,
                     jitter / 1e3, s.max_late / 1e3, s.missed);
+        if (s.last_send)
+            std::printf("  send_dt_us(min/max)=%.1f/%.1f outside10pct=%lu rephased=%lu\n",
+                        s.shortest / 1e3, s.longest / 1e3, s.outside, s.rephased);
     }
     if (s.valid) {
         std::printf("  counter=%u", s.counter);
@@ -261,7 +284,7 @@ void print(const Stats &s, std::int64_t period, bool final) {
     std::fflush(stdout);
 }
 
-int run(const Bus &b, unsigned cycle_us, unsigned seconds) {
+int run(const Bus &b, unsigned cycle_us, unsigned seconds, test::StreamTest *stream) {
     const std::int64_t period = cycle_us * 1000LL;
     // One snapshot slot. A slow terminal can skip a report, never a bus cycle.
     Stats slot{};
@@ -277,22 +300,49 @@ int run(const Bus &b, unsigned cycle_us, unsigned seconds) {
         }
     });
 
+    std::thread control;
+    if (stream) {
+        try {
+            control = std::thread([&] { stream->control(stop); });
+            if (stream->plan.cycle_cpu >= 0) {
+                cpu_set_t cpu;
+                CPU_ZERO(&cpu);
+                CPU_SET(stream->plan.cycle_cpu, &cpu);
+                if (sched_setaffinity(0, sizeof cpu, &cpu))
+                    throw std::runtime_error("cannot set cycle thread affinity");
+                std::printf("cycle CPU=%d (normal scheduling)\n", stream->plan.cycle_cpu);
+            }
+        }
+        catch (...) {
+            stream->broken = true;
+            if (control.joinable()) control.join();
+            done = true;
+            reporter.join();
+            throw;
+        }
+        // All workers inherited blocked termination signals. Only the cycle
+        // thread handles them, so an SDO or ACK cannot be interrupted.
+        pthread_sigmask(SIG_UNBLOCK, &termination, nullptr);
+    }
     Stats s{};
     s.now = s.start = now_ns();
     auto target = s.start + period;
     auto next_report = s.start + second;
     const auto duration = seconds * second;
     int sleep_error = 0;
-    while (!stop) {
-        const timespec deadline{target / second, target % second};
+    while (stream ? !stream->done : !stop) {
+        // In SM mode leave a small wake-up margin on the non-RT host.
+        const auto margin = stream && stream->plan.cycle_cpu >= 0 ? 500'000 : 200'000;
+        const auto wake = stream ? target - margin : target;
+        const timespec deadline{wake / second, wake % second};
         sleep_error = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, nullptr);
         if (sleep_error == EINTR) {
             sleep_error = 0;
             continue;
         }
-        if (sleep_error || stop) break;
+        if (sleep_error || (!stream && stop)) break;
         const auto previous = s.now;
-        s.now = now_ns();
+        do { s.now = now_ns(); } while (s.now < target);
         const auto late = s.now - target;
         s.max_late = std::max(s.max_late, late);
         s.missed += late / period;
@@ -310,7 +360,31 @@ int run(const Bus &b, unsigned cycle_us, unsigned seconds) {
             s.domain = {};
             break;
         }
-        if (duration && s.now - s.start >= duration) break;
+        if (stream) {
+            const auto sent = now_ns();
+            if (s.last_send) {
+                const auto dt = sent - s.last_send;
+                s.shortest = std::min(dt, s.shortest);
+                s.longest = std::max(dt, s.longest);
+                if (std::abs(dt - period) > period / 10 + 1000) ++s.outside;
+            }
+            s.last_send = sent;
+            // A late wake must not cause another SM2 event during the PDI
+            // copy. Rebase inside the firmware tolerance instead of catching up.
+            const auto earliest = sent + period - period / 20;
+            if (target < earliest) {
+                target = earliest;
+                ++s.rephased;
+            }
+            if ((s.good && !s.valid) || s.count_changes) stream->broken = true;
+            if (s.valid) {
+                const uint8_t *slots[8]{};
+                for (unsigned i = 0; i < stream->plan.slots; ++i)
+                    slots[i] = b.data + b.tx[4 + i];
+                stream->records.consume(slots, stream->acquiring ? s.now : 0, sent);
+                if (s.good == 50) stream->ready = true;
+            }
+        } else if (duration && s.now - s.start >= duration) break;
         if (s.now >= next_report) {
             if (!pending) {
                 slot = s;
@@ -318,6 +392,10 @@ int run(const Bus &b, unsigned cycle_us, unsigned seconds) {
             }
             next_report += (1 + (s.now - next_report) / second) * second;
         }
+    }
+    if (stream) {
+        pthread_sigmask(SIG_BLOCK, &termination, nullptr);
+        if (!stream->done) stream->broken = true;
     }
     done = true;
     // Collect the last LRW before releasing its domain, then let IgH send
@@ -328,8 +406,10 @@ int run(const Bus &b, unsigned cycle_us, unsigned seconds) {
             s.failed("final send", ecrt_master_send(b.master));
     }
     s.failed("deactivate", ecrt_master_deactivate(b.master));
+    if (control.joinable()) control.join();
     reporter.join();
     print(s, period, true);
+    const bool success = !stream || stream->report();
     if (s.failed_call)
         std::fprintf(stderr, "IgH %s failed (%d): %s\n", s.failed_call, s.error_code,
                      std::strerror(-s.error_code));
@@ -337,7 +417,7 @@ int run(const Bus &b, unsigned cycle_us, unsigned seconds) {
     if (s.errors || sleep_error) return 1;
     if (!s.valid || s.bad_wc || s.lost_op || s.count_changes) return 2;
     if (!s.samples[2].fresh(s.now, true) || s.samples[2].stale_cycles) return 3;
-    return 0;
+    return success ? 0 : 4;
 }
 
 unsigned number(std::string_view text) {
@@ -348,34 +428,101 @@ unsigned number(std::string_view text) {
         throw std::invalid_argument("expected an unsigned integer");
     return n;
 }
+test::Route route(std::string_view text) {
+    auto field = [&] {
+        const auto sep = text.find(':');
+        if (sep == text.npos) throw std::invalid_argument("expected PORT:ID:MASK");
+        const auto n = number(text.substr(0, sep));
+        text.remove_prefix(sep + 1);
+        return n;
+    };
+    return {field(), field(), number(text)};
+}
 } // namespace
 
 int main(int argc, char **argv) try {
-    unsigned cycle_us = 5000, seconds = 0;
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    test::Plan plan;
+    bool assigned = false, period = false, timed = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--help") {
-            std::puts("fa-testtool [--cycle-us 5000] [--seconds 0]\n"
-                      "0 seconds: run until SIGINT/SIGTERM. Trigger is always zero.");
+            std::puts("fa-testtool [--cycle-us US] [--seconds S] [--slots N] [--mag]\n"
+                      "            [--stream PORT:ID:MASK ...] [--samples] [--cpu N]\n"
+                      "Default: standard PDOs at 5000 us until SIGINT/SIGTERM. Trigger always zero.\n"
+                      "Explicit tests: 4000 us, 5 s acquisition (0 until signal), plus setup/cleanup.\n"
+                      "--slots 0..8 assigns optional SM3 PDOs, no source unless selected.\n"
+                      "--mag selects P1:2 on slot 0. --stream uses a decimal slot mask (3 = slots 0+1).\n"
+                      "--samples prints the last decoded payload after capture.\n"
+                      "--cpu N pins the explicit test cycle thread and uses a 500 us wake margin.");
             return 0;
         }
+        if (arg == "--mag") { plan.routes.push_back({1, 2, 1}); continue; }
+        if (arg == "--samples") { plan.verbose = true; continue; }
         if (i + 1 == argc) throw std::invalid_argument("missing value, see --help");
-        if (arg == "--cycle-us") cycle_us = number(argv[++i]);
-        else if (arg == "--seconds") seconds = number(argv[++i]);
+        const std::string_view value = argv[++i];
+        if (arg == "--cycle-us") { plan.cycle_us = number(value); period = true; }
+        else if (arg == "--seconds") { plan.seconds = number(value); timed = true; }
+        else if (arg == "--slots") { plan.slots = number(value); assigned = true; }
+        else if (arg == "--cpu") {
+            const auto cpu = number(value);
+            cpu_set_t allowed;
+            if (cpu >= CPU_SETSIZE || sched_getaffinity(0, sizeof allowed, &allowed) ||
+                !CPU_ISSET(cpu, &allowed)) throw std::invalid_argument("unavailable CPU");
+            plan.cycle_cpu = int(cpu);
+        }
+        else if (arg == "--stream") plan.routes.push_back(route(value));
         else throw std::invalid_argument("unknown option, see --help");
     }
-    if (cycle_us < 1000 || cycle_us > 50000)
+    unsigned used = 0, sources = 0;
+    for (const auto &r : plan.routes) {
+        if (r.port < 1 || r.port > 2 || r.id > 2 || !r.mask || r.mask > 255 || (used & r.mask))
+            throw std::invalid_argument("need port 1..2, ID 0..2 and disjoint masks 1..255");
+        const unsigned source = 1u << ((r.port - 1) * 3 + r.id);
+        if (sources & source) throw std::invalid_argument("one mask per source");
+        sources |= source;
+        used |= r.mask;
+    }
+    if (!assigned) while (used >> plan.slots) ++plan.slots;
+    if (plan.slots > 8 || (used >> plan.slots) || (plan.verbose && !used))
+        throw std::invalid_argument("check slots 0..8, route mask and --samples");
+    const bool streaming = assigned || used;
+    if (!streaming && plan.cycle_cpu >= 0)
+        throw std::invalid_argument("--cpu requires --slots, --mag or --stream");
+    if (!period) plan.cycle_us = streaming ? 4000 : 5000;
+    if (!timed && streaming) plan.seconds = 5;
+    if (plan.cycle_us < 1000 || plan.cycle_us > 50000)
         throw std::invalid_argument("cycle must be 1000..50000 us");
     std::signal(SIGINT, interrupt);
     std::signal(SIGTERM, interrupt);
+    sigemptyset(&termination);
+    sigaddset(&termination, SIGINT);
+    sigaddset(&termination, SIGTERM);
     if (ecrt_version_magic() != ECRT_VERSION_MAGIC)
         throw std::runtime_error("IgH library/header version mismatch");
     std::unique_ptr<ec_master_t, decltype(&ecrt_release_master)> master(
         ecrt_open_master(0), ecrt_release_master);
     if (!master) throw std::runtime_error("cannot open IgH master 0");
     Bus bus{master.get()};
-    configure(bus, cycle_us);
-    return run(bus, cycle_us, seconds);
+    discover(bus);
+    if (streaming && pthread_sigmask(SIG_BLOCK, &termination, nullptr))
+        throw std::runtime_error("cannot protect CoE transactions from interruption");
+    test::Sdo sdo{bus.master, bus.position};
+    test::Profile profile{};
+    int result;
+    try {
+        if (streaming) profile.setup(sdo, plan.slots, plan.cycle_us);
+        configure(bus, sdo, plan, streaming);
+        std::unique_ptr<test::StreamTest> stream;
+        if (streaming) stream = std::make_unique<test::StreamTest>(plan, sdo);
+        result = run(bus, plan.cycle_us, plan.seconds, stream.get());
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "fa-testtool: %s\n", e.what());
+        if (bus.data) ecrt_master_deactivate(bus.master);
+        result = 1;
+    }
+    profile.restore(sdo);
+    return result;
 } catch (const std::exception &e) {
     std::fprintf(stderr, "fa-testtool: %s\n", e.what());
     return 1;

@@ -1,11 +1,12 @@
-# FA TestToolkit V0.1.0
+# FA TestToolkit V0.2.0
 
 Native C++17 console test for one SensorBox EC100 on AI7020-8 LAN2.
 It uses the IgH EtherCAT C API on the existing Jetson Linux kernel.
 
 ## Build and run on the AI7020
 
-Follow [IgH installation and startup](docs/IGH_INSTALL_AI7020.md) first.
+IgH 1.6.14 is already installed on this gateway. See the
+[installation and startup record](docs/IGH_INSTALL_AI7020.md) for reproduction.
 Use the project root and the same user that has access to `/dev/EtherCAT0`.
 
 ```bash
@@ -22,7 +23,50 @@ The test accepts 1000–50000 µs. A finite duration includes transition to OP.
 To check OP and WKC independently, run `build/igh/bin/ethercat slaves` and
 `build/igh/bin/ethercat domains -v` while the test is active.
 
-## What the test checks
+## Explicit EC100 streaming tests
+
+Without a streaming option the application runs the V0.1.0 baseline.
+Run one command at a time with the master idle and the EC100 in PREOP.
+
+```bash
+build/fa-testtool --slots 1 --seconds 3
+build/fa-testtool --mag --samples --seconds 10
+build/fa-testtool --stream 1:2:3 --seconds 10
+build/fa-testtool --stream 1:2:1 --stream 2:2:2 --seconds 10
+```
+
+- `--slots N` assigns the first N optional PDOs (0–8) alongside the four
+  standard TxPDOs. On its own it tests the assignment with no source running.
+  **IgH 1.6.14 cannot transmit this SM3 with five or more slots.** Those
+  tests inspect the mapping and domain, then exit with an error before queueing.
+- `--stream PORT:ID:MASK` selects a sensor port (1 or 2), stream ID
+  (0 XYZ, 1 PCM, 2 MAG) and decimal slot mask. Mask 3 gives one source
+  slots 0 and 1. Use distinct sources and disjoint masks. The highest
+  selected bit determines the assignment size unless `--slots` is given.
+  `--mag` is shorthand for `--stream 1:2:1`.
+- Explicit tests default to 4000 µs and 5 seconds of acquisition **after**
+  qualification and any START/STATUS transactions. Setup and cleanup add
+  time. Use `--seconds 0` for continuous operation. Send SIGINT or SIGTERM
+  once and let STOP, STATUS, UNROUTE and PREOP restoration finish.
+  `--samples` prints all samples of the last record per populated slot.
+- For four slots use `--cycle-us 5000` on this device. The measured SM3
+  copy time alone is about 3908 µs. Optional `--cpu 5` pins only the cycle
+  thread to an available CPU for this process and increases the wake-up
+  margin from 200 to 500 µs. The thread spins for the remainder of that
+  margin. Scheduling remains non-RT. Leave affinity unset for reference
+  runs. The CPU 5 experiment increased timing excursions on this gateway.
+- The final report separates the complete START-to-STOP sequence from
+  the shared acquisition window. Select several seconds for MAG. At least
+  two records in the window are needed for continuity checks.
+- Exit 4 indicates a failed streaming check, including sync, admission,
+  service or payload errors. Review the diagnostics even on exit 0.
+  An unresolved service or occupied stream pool requires inspection before
+  another run. The tool does not clear other owners' results.
+
+See [EC100 streaming validation](docs/EC100_STREAM_VALIDATION.md) for
+the online checks, measurement definitions, test matrix and limitations.
+
+## What the V0.1.0 baseline checks
 
 The test waits up to 10 s for a completed scan on master 0. It locates
 exactly one EC100 among the responding devices. Use the discovered position
@@ -69,7 +113,7 @@ reference counter to zero. Use sample sequences to check freshness.
   missing or stale local data. Sensor availability and timing outliers
   are reported separately. Hardware acceptance remains with the developer.
 
-## Test record
+## Historical V0.1.0 test record
 
 On 2026-12-16, `ai7020-8` ran Ubuntu 22.04.5 aarch64 and kernel
 `5.15.148-tegra`. IgH 1.6.14 and the application built natively.
