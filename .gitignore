@@ -1,0 +1,10 @@
+/build/
+/out/
+*.o
+*.so
+*.a
+*.log
+*.csv
+*.bin
+*.raw
+.DS_Store
