@@ -1,15 +1,109 @@
-# Friedrich Automation — FA TestToolkit
+# FA TestToolkit V0.1.0
 
-Native tools for hardware, software, interface and end-to-end testing on Friedrich Automation edge systems. Not an SDK or a new framework.
+Native C++17 console test for one SensorBox EC100 on AI7020-8 LAN2.
+It uses the IgH EtherCAT C API on the existing Jetson Linux kernel.
 
-## Initial target — V0.1.0 / IgH EtherCAT Basic Test
-- AI7020-8 (Jetson Orin Nano); LAN1 engineering, LAN2 Microchip LAN743x dedicated to EtherCAT.
-- IgH native on the existing Ubuntu/Jetson Linux kernel (no Docker, no PREEMPT_RT yet).
-- EC100 in EtherCAT OP; cycle through the four default TxPDOs totalling 212 B.
-- Inspect working counter, AL/master/domain status, cycle timing and jitter; compact console report.
-- Record exact IgH install steps for later optional integration into `FA_PLATFORM_TOOLKIT`.
+## Build and run on the AI7020
 
-## Technical references
-Read-only: `pyroelectronic/FA_SensorBox_EC100_FW` (current ESI/SSC and `docs/EC100_V0_4_0_INTEGRATION.md`), `pyroelectronic/FA_PLATFORM_TOOLKIT` (host setup). See `AGENTS.md` for developer/agent rules.
+Follow [IgH installation and startup](docs/IGH_INSTALL_AI7020.md) first.
+Use the project root and the same user that has access to `/dev/EtherCAT0`.
 
-Implementation, actual build commands and test results will be added after the first real gateway session; do not predeclare success.
+```bash
+make
+build/igh/bin/ethercat slaves -v
+build/igh/bin/ethercat pdos -p 0
+build/fa-testtool --cycle-us 5000 --seconds 30
+```
+
+The Makefile uses `build/igh` for headers and the shared library. Override
+with `make -B IGH_PREFIX=/absolute/path` for a different installation.
+The default is 5000 µs and continuous operation until Ctrl+C or SIGTERM.
+The test accepts 1000–50000 µs. A finite duration includes transition to OP.
+To check OP and WKC independently, run `build/igh/bin/ethercat slaves` and
+`build/igh/bin/ethercat domains -v` while the test is active.
+
+## What the test checks
+
+The test waits up to 10 s for a completed scan on master 0. It locates
+exactly one EC100 among the responding devices. Use the discovered position
+for the CLI's `-p` option (0 on this gateway). Only the EC100 is configured.
+The expected vendor, product and revision are `0x125F / 0x100 / 0x1`.
+The program compares the scanned assignment, entry indices, subindices and
+bit lengths against [the V0.4.0 mapping](src/ec100.hpp). It registers all
+entries by position, checks each returned byte and bit offset, and rejects
+any other layout before activation. It never requests stream PDOs.
+
+| SM | PDO | Meaning | Bytes | Domain offset |
+|---|---|---|---:|---:|
+| 2 | 0x1601 | Trigger, master to EC100 | 4 | 0 |
+| 3 | 0x1A00 | Counter | 4 | 4 |
+| 3 | 0x1A10 | Sensor port 1 | 88 | 8 |
+| 3 | 0x1A11 | Sensor port 2 | 88 | 96 |
+| 3 | 0x1A12 | Local I/O including 13 padding bits | 32 | 184 |
+
+The single domain contains **212 bytes of inputs and 4 bytes of outputs**.
+The program always writes zero to `0x7010:01`. This resets the firmware's
+reference counter to zero. Use sample sequences to check freshness.
+
+## Reading the report
+
+- A separate thread prints cumulative statistics about once a second.
+  `TOTAL` reports the last exchange before deactivation. `valid` counts OP
+  cycles with a complete WKC of 3. `badWKC`, `nonOP`, `linkDown` and
+  `countMismatch` count affected cycles after the first valid exchange.
+  The last compares responding slaves with the initial scan. Counts can overlap.
+  `errors` counts failed IgH calls during exchange or shutdown.
+- Absolute `CLOCK_MONOTONIC` sleeps avoid drift. `dt_us` measures intervals
+  between wake-ups. `jitter_max_us` is the maximum absolute difference from
+  the requested interval. `late_max_us` measures the worst wake-up delay
+  relative to the deadline. `missed` counts whole skipped periods. These
+  measurements include startup and provide no real-time guarantee.
+- P1/P2 show quality and valid mask in hex, sequence, age and the first
+  signed raw value. Local I/O shows CH1 in µV and device current in µA
+  when valid. Values require a changing sequence, age below 100 ms and
+  the channel's valid bit. Sensor quality must also indicate valid data
+  without the stale bit. `updates` counts observed sequence changes and
+  `stale` counts unconfirmed cycles after the first fresh sample.
+- Exit 0 means the bus and local acquisition checks succeeded. Exit 1
+  indicates a setup, API or timer error, 2 a bus or WKC failure, and 3
+  missing or stale local data. Sensor availability and timing outliers
+  are reported separately. Hardware acceptance remains with the developer.
+
+## Test record
+
+On 2026-12-16, `ai7020-8` ran Ubuntu 22.04.5 aarch64 and kernel
+`5.15.148-tegra`. IgH 1.6.14 and the application built natively.
+The EC100 at position 0 reached OP. Both downstream devices (EC3A-IO1632
+and UR20-FBC-EC) stayed in PREOP during the check. The CLI independently
+confirmed a single LRW domain, WKC 3/3, SM2 size 4 with `00 00 00 00` and
+SM3 size 212 at offset 4. All 61 entries matched the reference, including
+the gap. The EC100 returned to PREOP after release.
+
+| Measurement | 5 ms, timed | 10 ms, SIGINT |
+|---|---:|---:|
+| Elapsed | 60.000 s | 4.990 s |
+| Cycles / valid in OP | 12000 / 11946 | 499 / 447 |
+| Interval min / mean / max (µs) | 4531.8 / 5000.0 / 5475.7 | 9878.2 / 10000.0 / 10133.2 |
+| Max absolute jitter / wake-up delay (µs) | 475.7 / 535.9 | 133.2 / 194.1 |
+| Missed periods / IgH API errors | 0 / 0 | 0 / 0 |
+| Incomplete WKC / non-OP cycles after startup | 0 / 0 | 0 / 0 |
+
+Both runs exited 0. In the 60 s run, the first 54 cycles were startup.
+The last samples on P1 and P2 were 2923 and 3263 (raw), aged 7 and 9 ms,
+both with quality `0x0FF` and mask `0x3FFF`. Each port showed 5695 sequence
+changes. Local I/O showed 5761 changes, CH1 at 74184 µV and mask `0x07`
+(current invalid). No source went stale after its first fresh sample.
+Local console summaries are in `build/test-5ms.log` and `build/test-10ms.log`.
+
+The master reported zero lost frames and zero TX errors. LAN2 showed zero
+RX/TX errors and drops. Some ESC port counters already read 255 before
+testing, including EC100 port 0 PHY and EC3A port 1 CRC/PHY. The readings
+were unchanged and were never cleared. Saturated counters cannot rule
+out further physical errors.
+
+IgH logged a missing application time at startup. The test uses monotonic
+scheduling without distributed clock synchronization. Earlier 10 ms trials
+showed unmatched or skipped datagrams and an AL state error at transitions.
+After collecting the final response and sending pending master traffic
+without another domain request, neither final run showed those transition
+errors. This does not establish a general timing guarantee.

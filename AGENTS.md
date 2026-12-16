@@ -43,3 +43,21 @@ FA TestToolkit is a small, native development/diagnostic/validation tool for Fri
 
 ## Completion criteria
 Native build succeeds on the AI7020; the actual EC100 reaches OP; the verified 212-byte default PDO mapping is read cyclically; counters/timing are visible; install/test steps are reproducible. If blocked by a genuine host/module mismatch, give the exact evidence and a minimal next action instead of modifying the BSP speculatively.
+
+## EC100 Firmware Reference
+
+The current EC100 firmware reference is located at:
+
+/home/friedrich/friedrich-projects/workspace/project/apps/FA_SensorBox_EC100_FW/ethercat-master
+
+Codex may read all necessary firmware sources, ESI, SII,
+PDO/CoE definitions, documentation and AGENTS.md.
+
+This directory is strictly read-only for Codex.
+Never modify, delete, generate files or execute Git writes there.
+
+All TestToolkit development takes place exclusively
+inside the FA_TESTTOOLKIT project directory.
+
+The reference is a copied firmware snapshot.
+It is not automatically synchronized with the Windows firmware.
