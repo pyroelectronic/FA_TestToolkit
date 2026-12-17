@@ -1,4 +1,158 @@
-# IgH 1.6.14 on the AI7020-8
+# Native IgH on the AI7020-8
+
+## V0.3.0 test version and preserved rollback
+
+Checked on 2026-12-17 on the AI7020-8, Ubuntu 22.04.5 ARM64, L4T R36.4.0,
+`5.15.148-tegra`. The [official tags](https://gitlab.com/etherlab.org/ethercat/-/tags)
+and a direct remote ref query showed only `1.7-dev` for the 1.7 line.
+The [stable-1.7 commit](https://gitlab.com/etherlab.org/ethercat/-/commit/3d929d3f755695ff86db1f764f31b8d562b03292)
+pinned in `tools/igh17.rev` identifies itself as 1.7.0. It is a branch
+snapshot, without a 1.7 release tag. The [upstream domain implementation](https://gitlab.com/etherlab.org/ethercat/-/blob/3d929d3f755695ff86db1f764f31b8d562b03292/master/domain.c)
+contains the segmentation code. No upstream source patch was applied.
+All 2708 regular archive files matched the extracted contents after build.
+
+### Capture the existing configuration first
+
+The installed 1.6.14 modules matched the previous build byte for byte.
+At the first preflight the modules were unloaded, /dev/EtherCAT0 absent,
+and LAN2 was administratively down and unmanaged. No running master needed
+to be stopped. We saved `pre-switch.txt`, the V0.2.0 executable (tag
+`v0.2.0`, 4801618), Makefile, installation notes, modules and SHA-256
+manifest in `build/rollback-1.6.14`. The old `build/igh` prefix is retained
+in place and included in that manifest. The installed modules remain in
+`/lib/modules/5.15.148-tegra/ethercat`. Keep both prefixes and the backup.
+This check verifies the saved reference without changing it.
+
+```bash
+sha256sum -c build/rollback-1.6.14/SHA256SUMS
+ip -brief link show lan2
+nmcli -g GENERAL.STATE device show lan2
+ethtool -i lan2
+lsmod | grep '^ec_' || true
+modinfo -n ec_master
+```
+
+On repeat visits, check the running version with
+`cat /sys/module/ec_master/version`. `modinfo ec_master` without a file
+path still resolves the installed **1.6.14**. If an instance is running,
+use its matching CLI. Stop the owning application via SIGINT, allow its
+cleanup to finish, confirm idle and inactive with `ethercat master` and
+verify PREOP with `ethercat slaves`. Save any changed configuration and
+device ACL before unloading. Unload only an idle pair, generic first,
+with `sudo rmmod ec_generic` and `sudo rmmod ec_master`. Never force unload.
+
+### Reproduce the separate 1.7 build
+
+Run from the TestToolkit root on this gateway. Reuse the prepared NVIDIA
+headers and the local Automake 1.16 extraction from the historical recipe
+below. No packages, kernel build, module installation into the system
+tree, system service or depmod are needed for the 1.7 test. For a fresh
+build directory use the following commands. Do not extract over a live
+build. The remote query is informational. The build always uses the pin.
+
+```bash
+git ls-remote --refs https://gitlab.com/etherlab.org/ethercat.git \
+  'refs/tags/1.7*' 'refs/tags/v1.7*' 'refs/heads/stable-1.7'
+(
+  set -e
+  rev=$(cat tools/igh17.rev)
+  cd build
+  K=/usr/src/linux-headers-5.15.148-tegra-ubuntu22.04_aarch64/3rdparty/canonical/linux-jammy/kernel-source
+  test "$(cat "$K/include/config/kernel.release")" = "$(uname -r)"
+  test -s "$K/Module.symvers"
+  test ! -e "ethercat-$rev"
+  curl -fLsS --proto '=https' "https://gitlab.com/etherlab.org/ethercat/-/archive/$rev/ethercat-$rev.tar.gz" -o "ethercat-$rev.tar.gz"
+  echo "acc034ffad54deffa243dff0ba66dec07e0aaca1ebf9728c07b79c3f6db16e45  ethercat-$rev.tar.gz" | sha256sum -c -
+  tar -xzf "ethercat-$rev.tar.gz"
+  export AUTOMAKE_LIBDIR="$PWD/deps/usr/share/automake-1.16"
+  export PERL5LIB="$AUTOMAKE_LIBDIR" ACLOCAL_AUTOMAKE_DIR="$PWD/deps/usr/share/aclocal-1.16"
+  export ACLOCAL="$PWD/deps/usr/bin/aclocal-1.16" AUTOMAKE="$PWD/deps/usr/bin/automake-1.16"
+  export GIT_CEILING_DIRECTORIES="$PWD" PACKAGE_METADATA_COMMIT="$rev"
+  prefix="$PWD/igh-1.7"
+  cd "ethercat-$rev"
+  ./bootstrap
+  ./configure --prefix="$prefix" --with-linux-dir="$K" --enable-generic --disable-eoe --disable-initd --with-systemdsystemunitdir=no
+  make -j2 REV="$rev" modules
+  make -j2 REV="$rev" all
+  make REV="$rev" install
+  modinfo master/ec_master.ko
+  modinfo devices/ec_generic.ko
+) > build/igh-1.7-build.log 2>&1
+build/igh-1.7/bin/ethercat version
+readelf -p .note.package build/igh-1.7/bin/ethercat
+make -B CXXFLAGS='-O2 -g -Werror'
+ldd build/fa-testtool | grep libethercat
+```
+
+The first archive build picked up the surrounding project's `v0.2.0` via
+upstream's fallback `git describe`. Setting the Git ceiling, make variable
+`REV` and `PACKAGE_METADATA_COMMIT` as above fixes both version strings
+and CLI metadata. For the already built tree we explicitly rebuilt
+the two CLI objects with `make -C tool -j2 REV="$rev" -W Command.cpp -W CommandVersion.cpp ethercat`
+before the final all/install. The kernel build repeated the existing GCC
+11.4 package revision warning. Both modules reported matching vermagic
+`5.15.148-tegra SMP preempt mod_unload modversions aarch64`.
+The application links `build/igh-1.7/lib/libethercat.so.1.3.0`.
+Both snapshots use the same public ecrt version magic. The kernel ioctl
+versions are 38 for this 1.7 build and 37 for 1.6.14. Mixing them fails
+at device open. For large domains the application also checks the loaded
+module revision strings before any CoE changes.
+
+### Load the tested build layout
+
+The AI7020-specific helper refuses an existing master, a wrong kernel or
+a mismatched LAN2. It brings up only the approved unmanaged LAN2 and loads
+the pinned pair directly via insmod. It grants the local user access only
+to the resulting node. No persistent network settings are changed.
+
+```bash
+bash tools/start-igh17.sh --check
+sudo bash tools/start-igh17.sh
+cat /sys/module/ec_{master,generic}/version
+build/igh-1.7/bin/ethercat master
+build/igh-1.7/bin/ethercat slaves
+```
+
+After a reboot this is a manual start. Keep the 1.6.14 module paths and
+the project-local 1.7 paths distinct. Start the application only after
+confirming the pair, attached MAC and slaves.
+
+On 2026-12-17 the developer ran the helper locally. Both loaded modules
+and the CLI reported 1.7.0 at the pinned revision. The [hardware runs](EC100_STREAM_VALIDATION.md)
+confirmed OP with 216, 472 and 2264 bytes. At the end of testing the
+1.7 pair remained loaded, the master was idle and LAN2 was up.
+
+### Roll back to the installed 1.6.14
+
+First stop the application and verify idle master and PREOP as above.
+These commands assume the 1.7 pair is loaded and LAN2 remains up.
+Skip the unload commands if no EtherCAT modules are loaded.
+
+```bash
+sha256sum -c build/rollback-1.6.14/SHA256SUMS
+sudo rmmod ec_generic
+sudo rmmod ec_master
+sudo modprobe ec_master main_devices=80:34:28:42:00:db
+sudo modprobe ec_generic
+sudo udevadm settle
+sudo setfacl -m u:friedrich:rw /dev/EtherCAT0
+cat /sys/module/ec_{master,generic}/version
+build/igh/bin/ethercat master
+build/igh/bin/ethercat slaves
+ldd build/rollback-1.6.14/fa-testtool | grep libethercat
+build/rollback-1.6.14/fa-testtool --seconds 5
+```
+
+This rollback recipe uses the original, previously tested binary, library
+and modules. An in-place live downgrade is not part of the validation.
+
+---
+
+## Historical IgH 1.6.14 installation
+
+The commands below document the original setup with its matching source
+tree and Makefile. For V0.3.0 use the separate build above. To return to
+the saved V0.2.0 binary, follow the rollback section without reinstalling.
 
 Native V0.1.0 lab setup on `ai7020-8`, 2026-12-16. Run the blocks in order
 from the FA_TESTTOOLKIT root, using Bash. See the [test record](../README.md)

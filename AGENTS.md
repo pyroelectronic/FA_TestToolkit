@@ -10,7 +10,7 @@ FA TestToolkit is a small, native development/diagnostic/validation tool for Fri
 - The developer confirms that the software selected in their Platform Toolkit `config.txt` has been installed and hardware-tested on this AI7020 (including GPU/AI libraries, Docker services and network setup). Do not reinstall it.
 - LAN1: engineering/SSH. LAN2: Microchip LAN743x, unmanaged, dedicated to EtherCAT. Discover the actual interface name/MAC; do not assume one.
 - `g++` exists. Use native C++ and the official IgH EtherCAT C API. Use CMake if available; install only if needed.
-- IgH 1.6.14 is installed and hardware-tested on the AI7020-8. Reuse the native tools and library in `build/igh`, the installed ec_master/ec_generic modules and the existing Makefile. See docs/IGH_INSTALL_AI7020.md. No reinstallation, kernel, BSP or network changes for V0.2.0.
+- IgH 1.6.14 is the hardware-tested rollback installation (`build/igh`, system modules). V0.3.0 uses the separate official stable-1.7 snapshot in `tools/igh17.rev` and `build/igh-1.7`. Keep modules, CLI and application library consistent. See docs/IGH_INSTALL_AI7020.md. Do not mix versions.
 - Codex is operated from Windows via a supported remote connection; **all build and hardware commands must actually run on the AI7020**, not on Windows/WSL/cloud.
 
 ## Authoritative reference repositories
@@ -41,11 +41,16 @@ FA TestToolkit is a small, native development/diagnostic/validation tool for Fri
 - Use monotonic time and an absolute-time sleep for the initial non-RT scheduler where feasible; measure actual behavior. No heavy framework.
 - Keep this default invocation and zero Trigger behavior intact. The tagged V0.1.0 basic test passed developer hardware acceptance.
 
-## V0.2.0 — current EC100 multi-stream validation
+## V0.2.0 — tagged EC100 multi-stream reference
 - Streaming and CoE control require explicit CLI selection. Keep the four standard inputs and 4 B zero outputs. Only configure the identified EC100, leaving downstream devices out of the domain.
 - Verify the copied V0.4.0 sources, design and integration documents, active ESI/SSC and live CoE. Test 0/1/2/4/8 optional slots through PREOP assignment only. Never change fixed PDO maps. Distinguish assignment, actual domain, OP, WKC, sync/PDI budget, admission and valid payload.
 - Begin with 4 ms SM synchronization, 500 µs guard and fresh SSC PDI evidence for the current plan. Prioritize port 1 MAG ID 2, then striping, multiple sources and both ports within the actual limits. Use generation and transaction checks, correlated status chunks, STOP and unroute on controlled completion. Never retry ambiguous mutations blindly.
 - Measure continuity, samples, errors, transport and timing. Keep blocking service calls and reporting outside the periodic exchange. Document reproducible results and blockers for EC100_3, which owns firmware corrections. No SDK, UI, recording subsystem, camera/AI or RT changes.
+
+## V0.3.0 — official IgH 1.7 and the full EC100 image
+- Preserve the V0.2.0 and 1.6.14 rollback path. No IgH patches, backports or fork. The developer approved bringing up the dedicated unmanaged LAN2 for testing. Leave it active. Keep LAN1, IP, routes, NetworkManager, kernel and BSP unchanged.
+- Regress standard PDOs and one MAG source first. Gate A requires the real 2264 B domain, verified segmented exchange through byte 2263, OP and complete WKC from the actual domain. Use eight idle slots at 20 ms first. If transfer fails, document the cause and stop there.
+- After A, measure fresh SSC PDI and timing reserve (B). Assess all six sources at full rates using current transport evidence, admission and eight slots (C). Distinguish calculations from measurements. EC100_3 owns any PDI, QSPI or firmware changes. See docs/EC100_FULL_STREAM_FEASIBILITY.md.
 
 ## EC100 Firmware Reference
 

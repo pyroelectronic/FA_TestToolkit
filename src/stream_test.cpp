@@ -18,7 +18,12 @@ void StreamTest::control(const std::atomic<bool> &stop) {
     };
     bool baseline = false;
     try {
-        const auto limit = Clock::now() + 15s;
+        // A cold eight-slot configuration needed 694 scheduler periods to
+        // reach OP on the AI7020, then 50 good exchanges to arm the test.
+        // Leave headroom for the IgH configuration FSM at slow cycle rates.
+        auto limit = Clock::now() + 15s;
+        if (plan.slots > 4)
+            limit += std::chrono::microseconds(750ULL * plan.cycle_us);
         while (!ready) {
             check_bus();
             if (Clock::now() >= limit) throw std::runtime_error("OP/complete WKC timeout");

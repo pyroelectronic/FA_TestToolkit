@@ -1,27 +1,37 @@
-# FA TestToolkit V0.2.0
+# FA TestToolkit V0.3.0
 
 Native C++17 console test for one SensorBox EC100 on AI7020-8 LAN2.
 It uses the IgH EtherCAT C API on the existing Jetson Linux kernel.
 
+On 2026-12-17 the EC100 reached OP with a 2264-byte domain at 20 ms.
+IgH 1.7 exchanged all eight idle slots through byte 2263 with WKC 3/3.
+The measured SM3 maximum of 7.106 ms by itself exceeds the 2 ms target.
+The full six-source profile awaits EC100 firmware optimization and
+hardware qualification. See the [measurements](docs/EC100_STREAM_VALIDATION.md)
+and [decision for EC100_3](docs/EC100_FULL_STREAM_FEASIBILITY.md).
+
 ## Build and run on the AI7020
 
-IgH 1.6.14 is already installed on this gateway. See the
-[installation and startup record](docs/IGH_INSTALL_AI7020.md) for reproduction.
+V0.3.0 uses the pinned official IgH 1.7 snapshot. The tagged V0.2.0 and
+its installed 1.6.14 modules and library remain the rollback reference.
+See [native build, module startup and rollback](docs/IGH_INSTALL_AI7020.md)
+and [full stream feasibility](docs/EC100_FULL_STREAM_FEASIBILITY.md).
 Use the project root and the same user that has access to `/dev/EtherCAT0`.
 
 ```bash
 make
-build/igh/bin/ethercat slaves -v
-build/igh/bin/ethercat pdos -p 0
+build/igh-1.7/bin/ethercat version
+build/igh-1.7/bin/ethercat slaves -v
+build/igh-1.7/bin/ethercat pdos -p 0
 build/fa-testtool --cycle-us 5000 --seconds 30
 ```
 
-The Makefile uses `build/igh` for headers and the shared library. Override
-with `make -B IGH_PREFIX=/absolute/path` for a different installation.
+The Makefile uses `build/igh-1.7` for headers and the shared library.
+Use `make -B` after switching versions. Verify with `ldd build/fa-testtool`.
 The default is 5000 µs and continuous operation until Ctrl+C or SIGTERM.
 The test accepts 1000–50000 µs. A finite duration includes transition to OP.
-To check OP and WKC independently, run `build/igh/bin/ethercat slaves` and
-`build/igh/bin/ethercat domains -v` while the test is active.
+To check OP and WKC independently, run `build/igh-1.7/bin/ethercat slaves` and
+`build/igh-1.7/bin/ethercat domains -v` while the test is active.
 
 ## Explicit EC100 streaming tests
 
@@ -31,20 +41,24 @@ Run one command at a time with the master idle and the EC100 in PREOP.
 ```bash
 build/fa-testtool --slots 1 --seconds 3
 build/fa-testtool --mag --samples --seconds 10
+build/fa-testtool --slots 8 --cycle-us 20000 --seconds 10
 build/fa-testtool --stream 1:2:3 --seconds 10
 build/fa-testtool --stream 1:2:1 --stream 2:2:2 --seconds 10
 ```
 
 - `--slots N` assigns the first N optional PDOs (0–8) alongside the four
   standard TxPDOs. On its own it tests the assignment with no source running.
-  **IgH 1.6.14 cannot transmit this SM3 with five or more slots.** Those
-  tests inspect the mapping and domain, then exit with an error before queueing.
+  Five to eight slots require the pinned 1.7 master and generic module.
+  With 5–8 slots and no routes it checks that each measured receive after
+  the first valid OP exchange refreshes every idle payload through the last
+  input byte. The trigger stays zero and fixed PDO mappings stay unchanged.
 - `--stream PORT:ID:MASK` selects a sensor port (1 or 2), stream ID
   (0 XYZ, 1 PCM, 2 MAG) and decimal slot mask. Mask 3 gives one source
   slots 0 and 1. Use distinct sources and disjoint masks. The highest
   selected bit determines the assignment size unless `--slots` is given.
   `--mag` is shorthand for `--stream 1:2:1`.
-- Explicit tests default to 4000 µs and 5 seconds of acquisition **after**
+- Explicit tests default to 4000 µs (20000 µs for five to eight slots)
+  and 5 seconds of acquisition **after**
   qualification and any START/STATUS transactions. Setup and cleanup add
   time. Use `--seconds 0` for continuous operation. Send SIGINT or SIGTERM
   once and let STOP, STATUS, UNROUTE and PREOP restoration finish.
@@ -93,7 +107,9 @@ reference counter to zero. Use sample sequences to check freshness.
 
 - A separate thread prints cumulative statistics about once a second.
   `TOTAL` reports the last exchange before deactivation. `valid` counts OP
-  cycles with a complete WKC of 3. `badWKC`, `nonOP`, `linkDown` and
+  cycles with a complete WKC. IgH derives the expected value from the actual
+  datagrams. The denominator is unknown (0) until the first complete result.
+  `badWKC`, `nonOP`, `linkDown` and
   `countMismatch` count affected cycles after the first valid exchange.
   The last compares responding slaves with the initial scan. Counts can overlap.
   `errors` counts failed IgH calls during exchange or shutdown.

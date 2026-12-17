@@ -190,12 +190,16 @@ void qualify(Sdo &s, unsigned cycle_us, bool measure) {
     const auto cycle = s.u32(0x820f, 1), guard = s.u32(0x820f, 2);
     const auto enabled = s.u16(0x1c33, 8);
     const auto observed = s.u32(0x1c33, 2), copy = s.u32(0x1c33, 6);
+    const auto output_copy = s.u32(0x1c32, 6);
+    const auto task_last = s.u32(0xf100, 7), task_max = s.u32(0xf100, 8);
     const auto minimum = s.u32(0x1c33, 5);
     const auto err = s.u8(0x1c33, 0x20) | s.u8(0x1c32, 0x20);
     const auto missed = s.u16(0x1c32, 0x0b), short_cycles = s.u16(0x1c33, 0x0c);
     std::printf("SM sync=%04x/%04x policy=%u us guard=%u us measure=%u SSCmin=%u ns "
                 "PDI=%u ns minCycle=%u ns syncError=%u missedSM=%u tooShort=%u\n",
                 out, in, cycle, guard, enabled, observed, copy, minimum, err, missed, short_cycles);
+    std::printf("  SM2 copy=%u ns F100 task interval last/max=%u/%u us (lifetime max)\n",
+                output_copy, task_last, task_max);
     require(out == 1 && in == 0x22 && cycle == cycle_us && guard == 500 && enabled == 1 &&
             !err && !missed && !short_cycles && observed && copy && (copy + 999ULL) / 1000 < cycle &&
             minimum < cycle * 1000ULL,

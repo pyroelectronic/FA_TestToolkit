@@ -12,10 +12,12 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <fstream>
 #include <memory>
 #include <pthread.h>
 #include <sched.h>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <thread>
 
@@ -41,7 +43,19 @@ struct Bus {
     unsigned rx[1]{}, tx[12]{}; // registered PDO offsets
     uint16_t position{};
     unsigned slave_count{};
+    unsigned probe_slots{};
 };
+
+// 1.6 and this 1.7 snapshot expose the same ecrt API version magic.
+// Check the actual loaded modules before touching the CoE assignment.
+void require_segmentation() {
+    for (const char *name : {"ec_master", "ec_generic"}) {
+        std::ifstream input(std::string("/sys/module/") + name + "/version");
+        std::string version;
+        if (!std::getline(input, version) || version != "1.7.0 " FA_IGH_REV)
+            throw std::runtime_error(std::string("large SM3 requires pinned IgH 1.7 module ") + name);
+    }
+}
 
 void discover(Bus &b) {
     auto *master = b.master;
@@ -151,13 +165,7 @@ void configure(Bus &b, test::Sdo &sdo, const test::Plan &plan, bool streaming) {
         ecrt_master_activate(b.master) || !(b.data = ecrt_domain_data(b.domain)))
         throw std::runtime_error("master activation failed");
     EC_WRITE_U32(b.data + b.rx[0], 0);
-    // IgH 1.6.14 domain.c splits between FMMUs only. Never enqueue an
-    // unsendable datagram, which would also stall the master FSM.
-    if (inputs / 8 > 1486) {
-        std::fprintf(stderr, "IgH 1.6.14: SM3 FMMU %u B exceeds 1486 B per datagram, "
-                     "domain activated for inspection only, no queue/OP/START\n", inputs / 8);
-        throw std::runtime_error("SM3 needs segmentation within one FMMU");
-    }
+    if (plan.slots > 4 && plan.routes.empty()) b.probe_slots = plan.slots;
 }
 
 struct Sample {
@@ -191,6 +199,9 @@ struct Stats {
     ec_master_state_t master{};
     ec_slave_config_state_t slave{};
     ec_domain_state_t domain{};
+    unsigned expected_wc{};
+    unsigned long refreshed{}, refresh_errors{};
+    unsigned last_byte{}, first_bad_byte{};
     unsigned long cycles{}, missed{}, good{}, bad_wc{}, lost_op{}, lost_link{}, count_changes{}, errors{};
     std::int64_t now{}, start{}, min_dt{INT64_MAX}, max_dt{}, sum_dt{}, max_late{};
     std::int64_t last_send{}, shortest{INT64_MAX}, longest{};
@@ -214,6 +225,14 @@ struct Stats {
 
 bool exchange(const Bus &b, Stats &s) {
     s.valid = false;
+    // In the assignment-only test the firmware clears every idle payload.
+    // Mark local input memory just before receive, *after* the previous send.
+    // A cached zero at the end of SM3 must not count as a fresh response.
+    const bool probe = b.probe_slots && s.good;
+    if (probe) {
+        for (unsigned i = 0; i < b.probe_slots; ++i)
+            std::memset(b.data + b.tx[4 + i] + 64, 0xa5, 192);
+    }
     if (s.failed("receive", ecrt_master_receive(b.master)) ||
         s.failed("process", ecrt_domain_process(b.domain)) ||
         s.failed("domain_state", ecrt_domain_state(b.domain, &s.domain)) ||
@@ -223,7 +242,27 @@ bool exchange(const Bus &b, Stats &s) {
 
     const bool op = s.master.link_up && s.slave.online &&
                     s.slave.operational && s.slave.al_state == EC_AL_STATE_OP;
-    const bool complete = s.domain.wc_state == EC_WC_COMPLETE && s.domain.working_counter == 3;
+    // The master computes the expected sum from its actual datagram pairs.
+    // The public API returns EC_WC_COMPLETE only for that nonzero sum.
+    const bool matched = s.domain.wc_state == EC_WC_COMPLETE && s.domain.working_counter;
+    if (matched && !s.expected_wc) s.expected_wc = s.domain.working_counter;
+    const bool complete = matched && s.domain.working_counter == s.expected_wc;
+    if (probe) {
+        bool fresh = op && complete;
+        for (unsigned i = 0; i < b.probe_slots; ++i) {
+            const auto off = b.tx[4 + i] + 64;
+            auto *p = b.data + off;
+            const auto *bad = std::find_if(p, p + 192, [](uint8_t v) { return v != 0; });
+            if (bad != p + 192) {
+                if (!s.first_bad_byte) s.first_bad_byte = off + unsigned(bad - p);
+                fresh = false;
+                std::memset(p, 0, 192); // never queue a probe pattern
+            }
+            s.last_byte = off + 191;
+        }
+        if (fresh) ++s.refreshed;
+        else ++s.refresh_errors;
+    }
     if (s.good) { // Count communication faults separately from startup.
         if (!complete) ++s.bad_wc;
         if (!op) ++s.lost_op;
@@ -247,12 +286,15 @@ bool exchange(const Bus &b, Stats &s) {
 void print(const Stats &s, std::int64_t period, bool final) {
     const char *wc = s.domain.wc_state == EC_WC_COMPLETE ? "complete" :
                      s.domain.wc_state == EC_WC_INCOMPLETE ? "incomplete" : "zero";
-    std::printf("%s%.3fs n=%lu link=%u slaves=%u AL=0x%x online=%u OP=%u WKC=%u/3(%s)"
+    std::printf("%s%.3fs n=%lu link=%u slaves=%u AL=0x%x online=%u OP=%u WKC=%u/%u(%s)"
                 " valid=%lu badWKC=%lu nonOP=%lu linkDown=%lu countMismatch=%lu errors=%lu\n",
                 final ? "TOTAL " : "", (s.now - s.start) / 1e9, s.cycles,
                 s.master.link_up, s.master.slaves_responding, s.slave.al_state,
-                s.slave.online, s.slave.operational, s.domain.working_counter, wc,
+                s.slave.online, s.slave.operational, s.domain.working_counter, s.expected_wc, wc,
                 s.good, s.bad_wc, s.lost_op, s.lost_link, s.count_changes, s.errors);
+    if (s.last_byte)
+        std::printf("  idle payload refresh=%lu errors=%lu through domain byte %u firstBadByte=%u\n",
+                    s.refreshed, s.refresh_errors, s.last_byte, s.first_bad_byte);
     if (s.cycles > 1) {
         const auto jitter = std::max(period - s.min_dt, s.max_dt - period);
         std::printf("  dt_us(min/avg/max)=%.1f/%.1f/%.1f jitter_max_us=%.1f"
@@ -376,7 +418,7 @@ int run(const Bus &b, unsigned cycle_us, unsigned seconds, test::StreamTest *str
                 target = earliest;
                 ++s.rephased;
             }
-            if ((s.good && !s.valid) || s.count_changes) stream->broken = true;
+            if ((s.good && !s.valid) || s.count_changes || s.refresh_errors) stream->broken = true;
             if (s.valid) {
                 const uint8_t *slots[8]{};
                 for (unsigned i = 0; i < stream->plan.slots; ++i)
@@ -398,8 +440,7 @@ int run(const Bus &b, unsigned cycle_us, unsigned seconds, test::StreamTest *str
         if (!stream->done) stream->broken = true;
     }
     done = true;
-    // Collect the last LRW before releasing its domain, then let IgH send
-    // any pending state-machine datagram without queuing a new LRW.
+    // Collect the last domain response, then send any pending FSM traffic.
     if (s.cycles && !s.errors) {
         std::this_thread::sleep_for(std::chrono::microseconds(cycle_us));
         if (!s.failed("final receive", ecrt_master_receive(b.master)))
@@ -416,6 +457,7 @@ int run(const Bus &b, unsigned cycle_us, unsigned seconds, test::StreamTest *str
     if (sleep_error) std::fprintf(stderr, "clock_nanosleep: %s\n", std::strerror(sleep_error));
     if (s.errors || sleep_error) return 1;
     if (!s.valid || s.bad_wc || s.lost_op || s.count_changes) return 2;
+    if (b.probe_slots && (!s.refreshed || s.refresh_errors || s.refreshed + 1 != s.good)) return 2;
     if (!s.samples[2].fresh(s.now, true) || s.samples[2].stale_cycles) return 3;
     return success ? 0 : 4;
 }
@@ -450,7 +492,7 @@ int main(int argc, char **argv) try {
             std::puts("fa-testtool [--cycle-us US] [--seconds S] [--slots N] [--mag]\n"
                       "            [--stream PORT:ID:MASK ...] [--samples] [--cpu N]\n"
                       "Default: standard PDOs at 5000 us until SIGINT/SIGTERM. Trigger always zero.\n"
-                      "Explicit tests: 4000 us, 5 s acquisition (0 until signal), plus setup/cleanup.\n"
+                      "Explicit tests: 4000 us (20000 us for 5..8 slots), 5 s acquisition plus setup/cleanup.\n"
                       "--slots 0..8 assigns optional SM3 PDOs, no source unless selected.\n"
                       "--mag selects P1:2 on slot 0. --stream uses a decimal slot mask (3 = slots 0+1).\n"
                       "--samples prints the last decoded payload after capture.\n"
@@ -489,7 +531,7 @@ int main(int argc, char **argv) try {
     const bool streaming = assigned || used;
     if (!streaming && plan.cycle_cpu >= 0)
         throw std::invalid_argument("--cpu requires --slots, --mag or --stream");
-    if (!period) plan.cycle_us = streaming ? 4000 : 5000;
+    if (!period) plan.cycle_us = !streaming ? 5000 : plan.slots > 4 ? 20000 : 4000;
     if (!timed && streaming) plan.seconds = 5;
     if (plan.cycle_us < 1000 || plan.cycle_us > 50000)
         throw std::invalid_argument("cycle must be 1000..50000 us");
@@ -500,6 +542,7 @@ int main(int argc, char **argv) try {
     sigaddset(&termination, SIGTERM);
     if (ecrt_version_magic() != ECRT_VERSION_MAGIC)
         throw std::runtime_error("IgH library/header version mismatch");
+    if (plan.slots > 4) require_segmentation();
     std::unique_ptr<ec_master_t, decltype(&ecrt_release_master)> master(
         ecrt_open_master(0), ecrt_release_master);
     if (!master) throw std::runtime_error("cannot open IgH master 0");

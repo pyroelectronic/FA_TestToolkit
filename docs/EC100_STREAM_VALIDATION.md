@@ -1,4 +1,260 @@
-# EC100 multi-stream validation on AI7020-8 · V0.2.0
+# EC100 hardware validation on AI7020-8 · V0.3.0
+
+**2026-12-17, Gate A.** The EC100 exchanged all eight idle streaming PDOs
+in OP at 20 ms. Two runs yielded 3624 complete OP exchanges, including
+3622 verified overwrites of every idle payload through domain byte 2263.
+The [PDI and product assessment](EC100_FULL_STREAM_FEASIBILITY.md)
+explains why this result does not qualify 2 ms or six active sources.
+
+The [native build and rollback](IGH_INSTALL_AI7020.md) used the unmodified
+official IgH stable-1.7 revision `3d929d3f755695ff86db1f764f31b8d562b03292`.
+The 1.7 CLI, library, ec_master and ec_generic ran on the same Jetson,
+kernel, LAN743x LAN2 (100 Mbit/s full duplex) and three-slave bus as the
+1.6.14 reference below. Master 0 found the EC100 at position 0
+(`0x125F / 0x100 / 1`). The F901 v1.0 signature and online mapping matched
+the copied V0.4.0 sources. Object 0x100A still reported `0.0.1`, which
+cannot identify a flashed source revision. Independent CLI snapshots
+showed EC3A-IO1632 and UR20-FBC-EC in PREOP. Neither had a domain mapping.
+The only output was the EC100 trigger at offset 0, always four zero bytes.
+
+## Reproduction and measurements
+
+Run one command at a time from the project root after checking the master
+and PREOP. No CPU pinning, DC synchronization or RT scheduling was used.
+
+```bash
+build/fa-testtool --seconds 5
+build/fa-testtool --mag --cycle-us 5000 --seconds 6 --samples
+build/fa-testtool --slots 8 --cycle-us 20000 --seconds 15
+build/fa-testtool --slots 8 --cycle-us 20000 --seconds 10
+build/fa-testtool --seconds 5
+```
+
+| Run | Domain B | Cycle µs | Elapsed s | Cycles / valid OP | Interval min / mean / max µs | Max jitter / delay µs |
+|---|---:|---:|---:|---:|---:|---:|
+| baseline | 216 | 5000 | 5.000 | 1000 / 947 | 4785.0 / 5000.0 / 5226.8 | 226.8 / 288.0 |
+| mag | 472 | 5000 | 23.605 | 4721 / 4578 | 4804.1 / 5000.0 / 5228.2 | 228.2 / 228.2 |
+| eight | 2264 | 20000 | 52.641 | 2632 / 1938 | 19202.8 / 20000.5 / 22221.8 | 2221.8 / 2221.9 |
+| pdi | 2264 | 20000 | 35.240 | 1762 / 1686 | 19849.1 / 20000.0 / 20150.9 | 150.9 / 151.0 |
+| restore | 216 | 5000 | 5.000 | 1000 / 948 | 4765.2 / 5000.0 / 5249.9 | 249.9 / 309.2 |
+
+Elapsed times cover the periodic loop including startup and concurrent
+CoE operations. All five runs returned 0 with WKC 3/3 in OP. There were
+zero missed periods, failed cyclic API calls, post-start WKC failures,
+OP losses, link losses or slave count changes. Master TX errors and lost
+frames and LAN2 errors and drops stayed zero. The explicit runs showed no
+increase in UART, CRC, DMA or timeout errors. IgH logged the usual missing
+application time warning at startup. No unmatched datagrams appeared.
+
+In the cold eight-slot run a single 22387.4 µs interval between send
+returns exceeded ±10% during PREOP. It took 694 cycles to reach OP plus
+50 complete exchanges to arm the test, close to the old 15 s timeout.
+The repeat used the revised startup allowance of 15 s plus 750 periods
+for more than four slots. Its send intervals spanned 19820.4–20237.3 µs.
+
+The MAG regression used P1 ID 2, IIS2MDC at 100 Hz, 32 × 6 B per block.
+ROUTE generation 1, START, active STATUS (session 1332817613), STOP,
+inactive STATUS and UNROUTE generation 2 were verified. The EC100 received
+28 blocks and published 28 records. All 28 decoded in order, 896 samples
+[0,896), including 19 records / 608 samples in the 6005 ms acquisition
+window. Queue high-water was 1/32. The initial restart explained the one
+unknown-gap indication. No subsequent gap, loss or overrun was detected.
+The stopped sensor reported nextSample 932. Continuity covers the delivered
+records only, with no assertion about draining the sensor at STOP.
+
+## Eight-slot mapping and evidence of reception
+
+Both runs started with the four standard inputs. PREOP assignment and OP
+readback of 0x1C13 gave the same 12 indices in this order. The application
+compared the fixed mapping entries over CoE and checked all 285 registered
+byte and bit positions, including SM2 and the 13-bit padding.
+
+| SM | PDOs | Length per PDO (B) | Domain offsets (decimal) |
+|---|---|---|---|
+| 2 | 0x1601 | 4 | 0 |
+| 3 | 0x1A00, 0x1A10, 0x1A11, 0x1A12 | 4, 88, 88, 32 | 4, 8, 96, 184 |
+| 3 | 0x1A20–0x1A27 | 256 each | 216, 472, 728, 984, 1240, 1496, 1752, 2008 |
+
+Read-only checks in a second terminal during OP used the following commands.
+
+```bash
+ec=build/igh-1.7/bin/ethercat
+"$ec" slaves
+"$ec" domains -v
+"$ec" reg_read -p 0 0x0600 32
+"$ec" reg_read -p 0 0x0810 16
+"$ec" master
+journalctl -k --since "09:07:35" | grep EtherCAT  # adjust to test start
+```
+
+The ESC registers showed enabled FMMU0 write, logical 0, length 4,
+physical 0x1100, and FMMU1 read, logical 4, length 0x08D4 (2260),
+physical 0x1400. Both covered bits 0–7 at their boundaries. SM2/SM3 were
+enabled at the same physical addresses and lengths. A single input FMMU
+spanned both LRDs. The kernel reported these datagrams in each run.
+
+| Command | Logical address | Bytes | Domain range | WKC contribution |
+|---|---:|---:|---:|---:|
+| LWR | 0x0000 | 4 | 0–3 | 1 |
+| LRD | 0x0004 | 1486 | 4–1489 | 1 |
+| LRD | 0x05D2 | 774 | 1490–2263 | 1 |
+
+IgH calculated expected WKC 3 from these three datagrams. The small
+domains used one LRW with contributions 2 + 1. The application requires
+`EC_WC_COMPLETE` and a nonzero counter, then retains that first complete
+value for comparison and display. See the pinned [domain implementation](https://gitlab.com/etherlab.org/ethercat/-/blob/3d929d3f755695ff86db1f764f31b8d562b03292/master/domain.c#L724).
+
+Slot 4 crosses the split, with its last six bytes in the second LRD.
+After the first valid OP exchange, the test filled only the eight local
+192-byte input payloads with 0xA5 after send and immediately before each
+receive. IgH copies LRD responses into the mapped memory during receive.
+An idle EC100 returns zeros. A nonzero byte fails the check and is cleared
+before queueing. Headers are decoded separately. In the first run all
+1937 probes succeeded, in the second all 1685 succeeded. Every slot had
+1938 and 1686 valid empty headers respectively, zero source records and
+zero errors. Independent 2264-byte CLI snapshots also showed all eight
+idle records through byte 2263. This proves refresh of the received image.
+It does not demonstrate new sensor samples or constitute a packet capture.
+
+## Fresh SSC measurements and shutdown
+
+Each explicit run used 0x1C32:01 = 1, 0x1C33:01 = 0x22 and 0x820F:01
+equal to the requested cycle in µs, with 0x820F:02 = 500 µs. After OP,
+50 complete exchanges and assignment readback, writing 1 to 0x1C33:08
+started a fresh measurement. Final values follow. Sync error, missed SM
+and too-short cycle counters read zero.
+
+| Run | SSC min 1C33:02 ns | SM3 max 1C33:06 ns | SM2 max 1C32:06 ns | F100:07 / :08 last / lifetime max µs |
+|---|---:|---:|---:|---:|
+| mag | 4826720 | 1516160 | 101040 | 553 / 3662 |
+| eight | 19780120 | 7105680 | 101640 | 7968 / 14781 |
+| pdi | 19761840 | 7105600 | 102000 | 7993 / 14829 |
+
+The first eight-slot read was 7104640 ns and rose to 7105680 ns. The
+repeat read 7105600 ns twice. The static 1C33:05 value of 100000 ns gives
+no estimate of the actual copy time. F100 maxima span earlier activity.
+
+The final baseline confirmed the restored 216-byte domain. At 09:11:08
+CET master 0 was idle and inactive with LAN2 up and all three devices in
+PREOP. The four standard inputs, sync 1/0x22, measurement off, cycle policy
+1000 µs, guard 500 µs and automatic baud limit 8000000 were restored or
+unchanged. Both links read 500000 bit/s. Both service states, active and
+unknown masks and all eight route states read zero.
+
+Local evidence is kept outside version control under `build/v03-<run>.*`
+using the table names (`.log`, `.kernel`, `.slaves`, `.domain`, `.before`,
+`.after` and for eight slots `.fmmu` and `.sm`), plus `build/v03-final.txt`.
+
+## Full-profile budget calculations
+
+These are calculations for both ports, each carrying all three sources.
+Source paths below are relative to the read-only EC100 snapshot listed
+in [Scope and evidence](#scope-and-evidence). C files are under
+`apps/ethercat_counter_foe_app/firmware/src/`. The P1 capabilities in
+the MAG run returned 32 samples/block for each source and the following
+nominal rates. Apply the same nominal rates to both boards for sizing.
+
+| Per port | Samples/s | B/sample | B/s | Blocks per request | Records per request | Records/s | Slot masks P1 / P2 (decimal) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| XYZ | 26667 | 6 | 160002 | 4 | 4 | 833.34375 | 3 / 48 |
+| PCM | 24000 | 2 | 48000 | 3 | 1 | 250 | 4 / 64 |
+| MAG | 100 | 6 | 600 | 1 | 1 | 3.125 | 8 / 128 |
+| Total per port | | | 208602 | | | 1086.46875 | |
+| Both ports | | | 417204 | | | 2172.9375 | |
+
+`fa_stream.c:447–488,548–613` selects bursts and checks admission.
+The table assumes full responses. Partial PCM bursts increase records/s.
+At 2 ms each slot provides 500 records/s. Two XYZ slots give 64 samples
+per cycle, allowing at most 64/26667 s or 2399 whole µs. A 2 ms period
+uses 83.33% of each XYZ pair. Dedicated PCM and MAG slots cannot donate
+their unused cycles. Eight slots at 20 ms carry only 400 records/s.
+
+For 100 Mbit/s full duplex at 2 ms the domain alone is 9.056 Mbit/s.
+The ordered LWR, full LRD and final LRD require three frames with normal
+MTU and the pinned [IgH frame packing](https://gitlab.com/etherlab.org/ethercat/-/blob/3d929d3f755695ff86db1f764f31b8d562b03292/master/master.c#L1077).
+For a process-only frame count `max(46, 2 + 10 + data + 2) + 38` bytes
+including EC header, datagram header, WKC, Ethernet padding, preamble,
+MAC, FCS and interframe gap. This gives 84 + 1538 + 826 = 2448 bytes per
+direction per period, or 9.792 Mbit/s. Allowing an illustrative additional
+50% for other traffic gives 14.688 Mbit/s per direction. This estimate
+does not bound mailbox bursts, turnaround latency or scheduling jitter.
+
+### RS485 per port
+
+`docs/FA_SENSOR_PROTOCOL_V1.md` §§10, 19, 20 documents qualification at
+0.5, 1, 3, 5 and 8 Mbit/s, fallback, ACK/confirm/rollback, BLOCK/BURST
+and triple-stream operation. It leaves 10 Mbit/s and a final multi-hour
+8 Mbit/s soak open. The six-source case in
+`docs/EC100_V0_4_0_INTEGRATION.md:214–227,447–466` used synthetic
+8 Mbit/s, 1 ms and 50 µs PDI. The present bench stayed at 500 kbit/s.
+
+For half-duplex 8N1 the firmware budgets 828, 252 and 247 wire bytes per
+full request/response (768+60, 192+60, 192+55). This gives 2.363 Mbit/s
+per port, 2.473 Mbit/s including 100 process and three status polls per
+second before management and guards. Reproduce admission in µs with
+`J(n) = ceil(n × 10000000 / baud) + 500`, `P = J(106)`, `S = J(151)`.
+The load is `100 × (P + S) + 3 × S + Σ ceil(J(bytes) × Hz / samples)`
+with 128, 96 and 32 samples respectively. It reserves a management job
+per 10 ms in addition to the process poll. The ceiling is strict.
+
+| Mbit/s | Required µs/s | Below 1000000 | PCM limit on max(PDI, task gap), µs |
+|---:|---:|---|---:|
+| 0.5 | 5580772 | no | — |
+| 1 | 2956502 | no | — |
+| 3 | 1207126 | no | — |
+| 5 | 857086 | yes | <930 |
+| 8 | 660342 | yes | <2267 |
+
+Use the previously observed capacities XYZ 12, PCM 10, MAG 8 blocks as
+sizing assumptions. Verify them and the actual rate per source on both
+ports for admission. At 8 Mbit/s P = 633, S = 689 and the three jobs take
+1535, 815 and 809 µs. One round costs P + 4S + all three jobs = 6548 µs
+before the larger of measured PDI and internal `maxTaskGapUs`. For PCM
+the next visit must precede the (10−1) × 32 / 24000 s buffer limit.
+Thus `6548 − 815 + 4000 + max(PDI, maxTaskGapUs) < 12000` in µs.
+XYZ allows <3386 µs, MAG <1914261 µs. At the P2 PCM status rate previously
+observed (24147.727 Hz, 251.539 records/s) the 8 Mbit/s load rises to
+661597 µs/s and PCM requires <2217 µs. At 5 Mbit/s it requires <880 µs.
+Use **8 Mbit/s per port** for qualification.
+
+`fa_stream.c:263,503,601–611,1320–1328` retains the worst task gap since
+initialization, including startup. F100:08 is a related lifetime task
+metric. It cannot replace the exact admission counter available in FAAD
+on rejection. The historical FAAD value was 11517 µs. A new measurement
+of SM3 alone does not clear or qualify this limit.
+
+### PDI source trace
+
+`slave_stack/ecatappl.c:226–261,441–476` times APPL_InputMapping plus
+HW_EscWriteIsr, compensates for clock read overhead and retains the
+maximum. Separate output mapping, ECAT_Application, surrounding ISR and
+other tasks also need time. `fa_ethercat.c:388–424,490–504` and
+`fa_stream.c:1112–1194` cover serialization, plan evidence, cycle
+tolerance and publication of all eight slots, including idle slots.
+The earlier four-slot idle maximum of 3907.92 µs and the current 7105.68 µs
+imply about 799.44 µs per extra slot across these runs.
+
+Under `config/same53_lan9255_evb/`, see the following paths.
+
+- `initialization.c:87–99` and `peripheral/qspi/plib_qspi_spi.c:65–68,155–173,232–339`
+  identify the 20 MHz single-SPI path and DRE/TXC completion handling.
+- `driver/lan9255/drv_lan9255.c:1426–1437` and
+  `driver/lan9255/drv_lan9255_ecat_util.h:93–103` select the Direct write path.
+- `driver/lan9255/drv_lan9255_ecat_util.c:467–580,990–995,1074–1094`
+  shows one chip select, a three-byte command/address exchange including
+  AL event capture, then 2260 separate one-byte spiWrite calls, each
+  followed by synchronous completion and busy checks. With zero calculated
+  write dummy bytes this is 2261 submissions. The 6200.48 µs difference
+  from the ideal 905.2 µs including command covers all software, mapping,
+  interrupts and bus gaps. Their individual shares require instrumentation.
+
+---
+
+# Historical EC100 multi-stream validation · V0.2.0 with IgH 1.6.14
+
+The following instructions and four-slot limit refer to the tagged
+V0.2.0 application and IgH 1.6.14 only. Use the matching saved binary
+and CLI for a rollback.
 
 **Recommended reproduction** on the tested host is
 `build/fa-testtool --mag --cycle-us 5000 --seconds 60 --samples`.
